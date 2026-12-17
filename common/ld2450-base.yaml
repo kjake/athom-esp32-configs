@@ -32,6 +32,10 @@ globals:
     type: int
     initial_value: "1"
     restore_value: False
+  - id: target1_reset_eligible
+    type: bool
+    initial_value: "false"
+    restore_value: False
   - id: entities_update_count
     type: unsigned int
     restore_value: False
@@ -74,8 +78,8 @@ interval:
           if (id(aggressive_target_clearing).state) {
             if ((now - id(target1_last_update)) > timeout_ms) {
               if (id(target1_reset) == 0) {
-                if (id(target1_active).state == true) {
-                  ESP_LOGD("custom", "No update in 3s, clearing");
+                if (id(target1_reset_eligible)) {
+                  ESP_LOGW("custom", "Target 1 frozen for %lus, resetting the radar", timeout_ms / 1000);
                   id(reboot_mmwave_sensor).press();
                   id(target1_reset) = 1;
                 }
@@ -419,6 +423,19 @@ number:
     id: installation_angle_ui
     unit_of_measurement: "º"
     min_value: -45
+    max_value: 45
+    step: 1
+    update_interval: never
+    optimistic: true
+    restore_value: true
+    initial_value: 0
+    icon: "mdi:angle-acute"
+    entity_category: config
+  - platform: template
+    name: "Installation Angle Vertical"
+    id: installation_angle_y_ui
+    unit_of_measurement: "º"
+    min_value: 0
     max_value: 45
     step: 1
     update_interval: never
@@ -1293,10 +1310,12 @@ uart:
           const static int16_t MIN_INT16_VAL = -32768;
 
           float max_distance = float(id(distance).state) * 10;
-          float installation_angle = id(installation_angle_ui).state * DEGREES_TO_RADIANS;
+          float installation_angle_x = id(installation_angle_ui).state * DEGREES_TO_RADIANS;
+          float installation_angle_y = id(installation_angle_y_ui).state * DEGREES_TO_RADIANS;
 
           static unsigned long assumed_present_until = 0;
           static bool prev_detected[3] = {false,false,false};
+<<<<<<< ours (customized)
           const static int MAX_POLY_VERTICES = 20;
 
           struct ParsedPolygon {
@@ -1335,6 +1354,25 @@ uart:
 
           auto point_in_poly = [](float px, float py, const ParsedPolygon& poly) -> bool {
             if (poly.count < 3) return false;
+=======
+
+          auto get_x_position = [](int16_t px, bool im) -> int16_t {
+            if (px < 0) px += MIN_INT16_VAL;
+            else px = -px;
+            if (im) px = -px;
+            return px;
+          };
+          auto get_y_position = [](int16_t py) -> int16_t {
+            if (py < 0) py += MIN_INT16_VAL;
+            else py = -py;
+            return py;
+          };
+
+
+          auto point_in_poly = [](float px, float py, const std::vector<float>& points) -> bool {
+            const size_t point_count = points.size() / 2;
+            if (point_count < 3) return false;
+>>>>>>> theirs (new upstream)
 
             bool inside = false;
             for (int i = 0, j = poly.count - 1; i < poly.count; j = i++) {
@@ -1438,32 +1476,29 @@ uart:
           bool p3_detected = *((uint16_t *)(&bytes[26])) != 0;
           bool target_masked = false;
 
+          // Stale Target Reset: remember target 1's raw position as reported by the
+          // radar; the reset decision is made after range / exclusion filtering below.
+          const uint16_t t1_raw_x_now = *((uint16_t *)(&bytes[4]));
+          const uint16_t t1_raw_y_now = *((uint16_t *)(&bytes[6]));
+
           if (p1_detected) {
-            int16_t p1_x = *((int16_t *)(&bytes[4]));
-            if (p1_x < 0) p1_x += MIN_INT16_VAL;
-            else p1_x = -p1_x;
-
-            int16_t p1_y = *((int16_t *)(&bytes[6]));
-            if (p1_y < 0) p1_y += MIN_INT16_VAL;
-            else p1_y = -p1_y;
-
+            int16_t p1_x = get_x_position(*((int16_t *)(&bytes[4])), id(inverse_mounting).state);
+            int16_t p1_y = get_y_position(*((int16_t *)(&bytes[6])));
             float p1_distance = sqrt(p1_x * p1_x + p1_y * p1_y);
-            
-            if (id(inverse_mounting).state) {
-              p1_x = -p1_x;
-            }
-            
+
             if (p1_distance > max_distance) {
               p1_detected = false;
             } else {
-              float p1_angle;
-              if (installation_angle != 0 || (update_entities && id(extra_entities) >= 4)) {
+              float p1_angle = 0;
+              if (update_entities && id(extra_entities) >= 4) {
                 p1_angle = atan2(p1_y, p1_x);
               }
-              if (installation_angle != 0) {
-                float angle = p1_angle - installation_angle;
-                p1_x = p1_distance * cos(angle);
-                p1_y = p1_distance * sin(angle);
+              p1_y = p1_y * cos(installation_angle_y);
+              if (installation_angle_x != 0) {
+                float rx = p1_x * cos(installation_angle_x) + p1_y * sin(installation_angle_x);
+                float ry = p1_y * cos(installation_angle_x) - p1_x * sin(installation_angle_x);
+                p1_x = rx;
+                p1_y = ry;
               }
               if (polygon_mode) {
                 if (point_in_poly(p1_x, p1_y, poly_exclusions[0])) {
@@ -1543,6 +1578,7 @@ uart:
                         id(target1_resolution).publish_state(p1_resolution);
                       }
                     }
+                    [[fallthrough]];
                   case 4:
                     p1_angle = (p1_angle * RADIANS_TO_DEGREES) - 90;
 
@@ -1552,8 +1588,10 @@ uart:
                     if (id(target1_distance).state != p1_distance) {
                       id(target1_distance).publish_state(p1_distance);
                     }
+                    [[fallthrough]];
                   case 3:
                     id(target1_active).publish_state(true);
+                    [[fallthrough]];
                   case 2:
                   case 1:
                     if (id(target1_x).state != p1_x) {
@@ -1569,6 +1607,25 @@ uart:
             }
           }
 
+          // Stale Target Reset eligibility, independent of the optional Target 1
+          // Active entity (forced false below "Above + Targets active") and updated
+          // on every accepted frame after range and exclusion filtering. An absent
+          // or filtered target is not eligible; a target that becomes eligible
+          // again starts a fresh timeout even at unchanged coordinates. A target
+          // reported at exactly the same raw position for longer than the timeout
+          // is reset once, until it moves, disappears or is filtered.
+          {
+            static uint16_t t1_raw_x = 0, t1_raw_y = 0;
+            const bool eligible = p1_detected;
+            if (!eligible || !id(target1_reset_eligible) || t1_raw_x_now != t1_raw_x || t1_raw_y_now != t1_raw_y) {
+              id(target1_last_update) = millis();
+              id(target1_reset) = 0;
+            }
+            id(target1_reset_eligible) = eligible;
+            t1_raw_x = t1_raw_x_now;
+            t1_raw_y = t1_raw_y_now;
+          }
+
           bool any_now = p1_detected || p2_detected || p3_detected;
           if (update_entities && !p1_detected && !target_masked) {
             bool preventClear = id(entry_exit_enabled).state && !any_now && prev_detected[0];
@@ -1582,6 +1639,7 @@ uart:
                     id(target1_resolution).publish_state(0);
                   }
                 }
+                [[fallthrough]];
               case 4:
                 if (!(assumed_present_until != 0 && millis() < assumed_present_until) && !preventClear) {
                   if (id(target1_distance).state != 0) {
@@ -1591,10 +1649,12 @@ uart:
                     id(target1_angle).publish_state(0);
                   }
                 }
+                [[fallthrough]];
               case 3:
                 if (!(assumed_present_until != 0 && millis() < assumed_present_until) && !preventClear) {
                   id(target1_active).publish_state(false);
                 }
+                [[fallthrough]];
               case 2:
               case 1:
                 if (!(assumed_present_until != 0 && millis() < assumed_present_until) && !preventClear) {
@@ -1611,31 +1671,23 @@ uart:
           target_masked = false;
 
           if (p2_detected) {
-            int16_t p2_x = *((int16_t *)(&bytes[12]));
-            if (p2_x < 0) p2_x += MIN_INT16_VAL;
-            else p2_x = -p2_x;
-
-            int16_t p2_y = *((int16_t *)(&bytes[14]));
-            if (p2_y < 0) p2_y += MIN_INT16_VAL;
-            else p2_y = -p2_y;
-
+            int16_t p2_x = get_x_position(*((int16_t *)(&bytes[12])), id(inverse_mounting).state);
+            int16_t p2_y = get_y_position(*((int16_t *)(&bytes[14])));
             float p2_distance = sqrt(p2_x * p2_x + p2_y * p2_y);
-            
-            if (id(inverse_mounting).state) {
-              p2_x = -p2_x;
-            }
-            
+
             if (p2_distance > max_distance) {
               p2_detected = false;
             } else {
-              float p2_angle;
-              if (installation_angle != 0 || (update_entities && id(extra_entities) >= 4)) {
+              float p2_angle = 0;
+              if (update_entities && id(extra_entities) >= 4) {
                 p2_angle = atan2(p2_y, p2_x);
               }
-              if (installation_angle != 0) {
-                float angle = p2_angle - installation_angle;
-                p2_x = p2_distance * cos(angle);
-                p2_y = p2_distance * sin(angle);
+              p2_y = p2_y * cos(installation_angle_y);
+              if (installation_angle_x != 0) {
+                float rx = p2_x * cos(installation_angle_x) + p2_y * sin(installation_angle_x);
+                float ry = p2_y * cos(installation_angle_x) - p2_x * sin(installation_angle_x);
+                p2_x = rx;
+                p2_y = ry;
               }
               if (polygon_mode) {
                 if (point_in_poly(p2_x, p2_y, poly_exclusions[0])) {
@@ -1703,6 +1755,7 @@ uart:
                         id(target2_resolution).publish_state(p2_resolution);
                       }
                     }
+                    [[fallthrough]];
                   case 4:
                     p2_angle = (p2_angle * RADIANS_TO_DEGREES) - 90;
 
@@ -1712,8 +1765,10 @@ uart:
                     if (id(target2_distance).state != p2_distance) {
                       id(target2_distance).publish_state(p2_distance);
                     }
+                    [[fallthrough]];
                   case 3:
                     id(target2_active).publish_state(true);
+                    [[fallthrough]];
                   case 2:
                   case 1:
                     if (id(target2_x).state != p2_x) {
@@ -1741,6 +1796,7 @@ uart:
                     id(target2_resolution).publish_state(0);
                   }
                 }
+                [[fallthrough]];
               case 4:
                 if (!(assumed_present_until != 0 && millis() < assumed_present_until) && !preventClear2) {
                   if (id(target2_distance).state != 0) {
@@ -1750,10 +1806,12 @@ uart:
                     id(target2_angle).publish_state(0);
                   }
                 }
+                [[fallthrough]];
               case 3:
                 if (!(assumed_present_until != 0 && millis() < assumed_present_until) && !preventClear2) {
                   id(target2_active).publish_state(false);
                 }
+                [[fallthrough]];
               case 2:
               case 1:
                 if (!(assumed_present_until != 0 && millis() < assumed_present_until) && !preventClear2) {
@@ -1770,31 +1828,23 @@ uart:
           target_masked = false;
 
           if (p3_detected) {
-            int16_t p3_x = *((int16_t *)(&bytes[20]));
-            if (p3_x < 0) p3_x += MIN_INT16_VAL;
-            else p3_x = -p3_x;
-
-            int16_t p3_y = *((int16_t *)(&bytes[22]));
-            if (p3_y < 0) p3_y += MIN_INT16_VAL;
-            else p3_y = -p3_y;
-
+            int16_t p3_x = get_x_position(*((int16_t *)(&bytes[20])), id(inverse_mounting).state);
+            int16_t p3_y = get_y_position(*((int16_t *)(&bytes[22])));
             float p3_distance = sqrt(p3_x * p3_x + p3_y * p3_y);
-            
-            if (id(inverse_mounting).state) {
-              p3_x = -p3_x;
-            }
-            
+
             if (p3_distance > max_distance) {
               p3_detected = false;
             } else {
-              float p3_angle;
-              if (installation_angle != 0 || (update_entities && id(extra_entities) >= 4)) {
+              float p3_angle = 0;
+              if (update_entities && id(extra_entities) >= 4) {
                 p3_angle = atan2(p3_y, p3_x);
               }
-              if (installation_angle != 0) {
-                float angle = p3_angle - installation_angle;
-                p3_x = p3_distance * cos(angle);
-                p3_y = p3_distance * sin(angle);
+              p3_y = p3_y * cos(installation_angle_y);
+              if (installation_angle_x != 0) {
+                float rx = p3_x * cos(installation_angle_x) + p3_y * sin(installation_angle_x);
+                float ry = p3_y * cos(installation_angle_x) - p3_x * sin(installation_angle_x);
+                p3_x = rx;
+                p3_y = ry;
               }
               if (polygon_mode) {
                 if (point_in_poly(p3_x, p3_y, poly_exclusions[0])) {
@@ -1862,6 +1912,7 @@ uart:
                         id(target3_resolution).publish_state(p3_resolution);
                       }
                     }
+                    [[fallthrough]];
                   case 4:
                     p3_angle = (p3_angle * RADIANS_TO_DEGREES) - 90;
                     
@@ -1871,8 +1922,10 @@ uart:
                     if (id(target3_distance).state != p3_distance) {
                       id(target3_distance).publish_state(p3_distance);
                     }
+                    [[fallthrough]];
                   case 3:
                     id(target3_active).publish_state(true);
+                    [[fallthrough]];
                   case 2:
                   case 1:
                     if (id(target3_x).state != p3_x) {
@@ -1900,6 +1953,7 @@ uart:
                     id(target3_resolution).publish_state(0);
                   }
                 }
+                [[fallthrough]];
               case 4:
                 if (!(assumed_present_until != 0 && millis() < assumed_present_until) && !preventClear3) {
                   if (id(target3_distance).state != 0) {
@@ -1909,10 +1963,12 @@ uart:
                     id(target3_angle).publish_state(0);
                   }
                 }
+                [[fallthrough]];
               case 3:
                 if (!(assumed_present_until != 0 && millis() < assumed_present_until) && !preventClear3) {
                   id(target3_active).publish_state(false);
                 }
+                [[fallthrough]];
               case 2:
               case 1:
                 if (!(assumed_present_until != 0 && millis() < assumed_present_until) && !preventClear3) {
